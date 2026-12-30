@@ -1,0 +1,20 @@
+name: PomodoroWatch
+options:
+  deploymentTarget:
+    watchOS: "10.0"
+targets:
+  PomodoroWatch:
+    type: application
+    platform: watchOS
+    sources: [PomodoroWatch]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.pomodoro.watch
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_WKApplication: YES
+        INFOPLIST_KEY_WKWatchOnly: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Pomodoro
+        MARKETING_VERSION: 6.0
+        CURRENT_PROJECT_VERSION: 1
+        SWIFT_VERSION: 5.0
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

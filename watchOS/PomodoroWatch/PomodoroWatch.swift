@@ -344,7 +344,7 @@ struct Home: View {
                 NavigationLink { settings } label: { menuLabel("Settings & Dropbox","gearshape") }
                 Text(m.status).font(.system(size:11)).foregroundStyle(.secondary)
                     .listRowBackground(Color.clear)
-            }.navigationTitle("Pomodoro")
+            }.navigationTitle("Kvantodoro")
         }
         .tint(accent)
         .task { await m.requestAlerts(); m.tick(); await m.sync() }

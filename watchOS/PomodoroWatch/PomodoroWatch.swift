@@ -3,8 +3,21 @@ import UserNotifications
 import WatchKit
 import CryptoKit
 import Security
+import Combine
 
 typealias Obj = [String: Any]
+
+// Retained for the lifetime of the app, including the frontmost inactive state.
+final class AlertDelegate: NSObject, UNUserNotificationCenterDelegate {
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.sound, .banner, .list])
+        if notification.request.identifier.hasPrefix("pomodoro-finish") {
+            DispatchQueue.main.async { WKInterfaceDevice.current().play(.notification) }
+        }
+    }
+}
 struct SyncError: Error, LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -20,12 +33,18 @@ struct SyncError: Error, LocalizedError {
     @Published var authURL: URL?
     @Published var challenge = ""
     @Published var busy = false
-    @Published var alerts = true
+    @Published var alerts = false
+    @Published var alertStatus = "Checking notifications…"
+    @Published var palette = UserDefaults.standard.string(forKey:"watch.palette") ?? "Orange" {
+        didSet { UserDefaults.standard.set(palette,forKey:"watch.palette") }
+    }
+    private let alertDelegate = AlertDelegate()
+    private var alertJob: Task<Void,Never>?
+    private var alertGeneration = 0
     private var verifier = ""
     private var refreshToken = ""
     private var device = UUID().uuidString.lowercased()
     private var clock: Int64 = 0
-    private var scheduled = ""
     private var lastSync = Date.distantPast
     private let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("pomodoro-watch.json")
     private let path = "/pomodoro-v5-state.json"
@@ -45,6 +64,7 @@ struct SyncError: Error, LocalizedError {
     func value(_ k: String, _ fallback: Int) -> Int { rows[k]?["v"] as? Int ?? fallback }
     func seconds(_ p: String) -> Int { 60 * value("setting:" + (p == "Focus" ? "focusdur" : p == "Short break" ? "shortdur" : "longdur"), p == "Focus" ? 25 : p == "Short break" ? 5 : 15) }
     init() {
+        UNUserNotificationCenter.current().delegate = alertDelegate
         if let data = try? Data(contentsOf: file), let obj = (try? JSONSerialization.jsonObject(with: data)) as? Obj {
             rows = obj["rows"] as? [String:Obj] ?? [:]; clock = obj["clock"] as? Int64 ?? 0
             device = obj["device"] as? String ?? device; key = obj["key"] as? String ?? ""; selected = obj["selected"] as? String ?? selected
@@ -70,9 +90,14 @@ struct SyncError: Error, LocalizedError {
             if let s = t["selected"] as? String, tasks.contains(s) { selected = s }
             if pending, let id = t["sessionId"] as? String, rows["history:"+id] != nil { fresh("Focus") }
         } else { fresh("Focus") }
-        tick(); scheduleAlert()
+        let expired = running && (timer["end"] as? Int64 ?? 0) <= now()
+        tick()
+        if !expired { scheduleAlert() }
     }
-    func commit() { timer["selected"] = selected; put("timer",timer); scheduleAlert() }
+    func commit(reschedule: Bool = true) {
+        timer["selected"] = selected; put("timer",timer)
+        if reschedule { scheduleAlert() }
+    }
     func toggle() {
         guard !pending else { return }
         if running { tick(); guard running else { return }; timer["running"] = false; timer["remaining"] = left; timer["end"] = 0 }
@@ -87,7 +112,9 @@ struct SyncError: Error, LocalizedError {
             if left == 0 {
                 if phase == "Focus" { timer["running"] = false; timer["pending"] = true; timer["remaining"] = 0; timer["end"] = 0; timer["finishedAt"] = end }
                 else { fresh("Focus") }
-                commit()
+                // The system owns delivery at the deadline. Do not cancel its
+                // pending request when the foreground countdown reaches zero.
+                commit(reschedule:false)
             }
         } else { left = timer["remaining"] as? Int ?? duration }
     }
@@ -105,18 +132,80 @@ struct SyncError: Error, LocalizedError {
     func addTask(_ name: String) { let s = name.trimmingCharacters(in:.whitespacesAndNewlines); guard !s.isEmpty,s.count <= 150 else { return }; put("task:"+s,["name":s,"active":true]) }
     func removeTask(_ name: String) { guard name != "General Work" else { return }; put("task:"+name,["name":name,"active":false]); if selected == name { selected = "General Work"; persist() } }
     func count(_ prefix: String) -> Int { history.filter { ($0["date"] as? String ?? "").hasPrefix(prefix) }.reduce(0){$0+($1["n"] as? Int ?? 1)} }
-    func requestAlerts() async { do { alerts = try await UNUserNotificationCenter.current().requestAuthorization(options:[.alert,.sound]); scheduleAlert() } catch { status = error.localizedDescription } }
-    func scheduleAlert() {
-        let id = "pomodoro-finish"
-        let signature = running ? String(timer["end"] as? Int64 ?? 0) + phase : ""
-        guard signature != scheduled else { return }; scheduled = signature
+    func requestAlerts() async {
         let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers:[id])
-        guard running, left > 0 else { return }
-        let c = UNMutableNotificationContent(); c.title = phase == "Focus" ? "Pomodoro complete" : "Break complete"; c.body = phase == "Focus" ? "Open Pomodoro to assign your session." : "Ready for another focus session."; c.sound = .default
-        center.add(UNNotificationRequest(identifier:id,content:c,trigger:UNTimeIntervalNotificationTrigger(timeInterval:Double(max(1,left)),repeats:false))) { error in
-            if let error = error { Task { @MainActor in self.status = "Alert failed: "+error.localizedDescription; self.scheduled = "" } }
+        do {
+            _ = try await center.requestAuthorization(options:[.alert,.sound])
+            await checkAlerts()
+            if running { scheduleAlert() }
+        } catch { alertStatus = "Permission error: " + error.localizedDescription }
+    }
+    func checkAlerts() async {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        alerts = settings.authorizationStatus == .authorized
+        if !alerts { alertStatus = "Notifications disabled — check Watch settings" }
+        else if settings.soundSetting == .disabled { alertStatus = "Notifications on; sound disabled" }
+        else { alertStatus = "Notifications allowed" }
+    }
+    func scheduleAlert() {
+        let center = UNUserNotificationCenter.current()
+        let deadline = timer["end"] as? Int64 ?? 0
+        let isRunning = running
+        let session = timer["sessionId"] as? String ?? ""
+        let currentPhase = phase
+        let id = "pomodoro-finish-" + session + "-" + String(deadline)
+        alertGeneration += 1
+        let generation = alertGeneration
+        let prior = alertJob
+        alertJob = Task { @MainActor [weak self] in
+            await prior?.value
+            guard let self = self, generation == self.alertGeneration else { return }
+            let pending = await center.pendingNotificationRequests()
+            guard generation == self.alertGeneration else { return }
+            // Never remove an alert simply because tick() has reached zero.
+            // Only explicit timer changes or reconciliation reach this method.
+            if isRunning && deadline <= self.now() { return }
+            let obsolete = pending.filter {
+                $0.identifier.hasPrefix("pomodoro-finish") && (!isRunning || $0.identifier != id)
+            }.map { $0.identifier }
+            center.removePendingNotificationRequests(withIdentifiers:obsolete)
+            guard isRunning else { return }
+            let settings = await center.notificationSettings()
+            guard generation == self.alertGeneration else { return }
+            self.alerts = settings.authorizationStatus == .authorized
+            guard self.alerts else { self.alertStatus = "Allow notifications in Watch settings"; return }
+            if pending.contains(where: { $0.identifier == id }) {
+                self.alertStatus = "Completion alert scheduled"; return
+            }
+            let delay = Double(deadline-self.now())/1000
+            guard delay > 0 else { return }
+            let content = UNMutableNotificationContent()
+            content.title = currentPhase == "Focus" ? "Pomodoro complete" : "Break complete"
+            content.body = currentPhase == "Focus" ? "Assign your focus session." : "Ready for another focus session."
+            content.sound = .default
+            let request = UNNotificationRequest(identifier:id,content:content,
+                trigger:UNTimeIntervalNotificationTrigger(timeInterval:max(0.1,delay),repeats:false))
+            do {
+                try await center.add(request)
+                if generation == self.alertGeneration {
+                    self.alertStatus = "Completion alert scheduled"
+                }
+            } catch {
+                if generation == self.alertGeneration { self.alertStatus = "Alert failed: " + error.localizedDescription }
+            }
         }
+    }
+    func testAlert() async {
+        let center = UNUserNotificationCenter.current()
+        await checkAlerts()
+        guard alerts else { return }
+        let c = UNMutableNotificationContent()
+        c.title = "Pomodoro test"; c.body = "Sound and haptic test"; c.sound = .default
+        do {
+            try await center.add(UNNotificationRequest(identifier:"pomodoro-finish-test",content:c,
+                trigger:UNTimeIntervalNotificationTrigger(timeInterval:10,repeats:false)))
+            alertStatus = "Test alert in 10 seconds"
+        } catch { alertStatus = "Test failed: " + error.localizedDescription }
     }
     func b64(_ d: Data) -> String { d.base64EncodedString().replacingOccurrences(of:"+",with:"-").replacingOccurrences(of:"/",with:"_").replacingOccurrences(of:"=",with:"") }
     func beginAuth() {
@@ -217,54 +306,166 @@ struct Home: View {
     @State private var manual = 1
     @State private var remove = false
     private let pulse = Timer.publish(every:1,on:.main,in:.common).autoconnect()
+    private var accent: Color {
+        switch m.palette {
+        case "Sage": return Color(red:0.36,green:0.82,blue:0.62)
+        case "Ice": return Color(red:0.34,green:0.74,blue:0.98)
+        default: return Color(red:1,green:0.48,blue:0.12)
+        }
+    }
+    private var phaseColor: Color { m.phase == "Focus" ? accent : Color(red:0.32,green:0.76,blue:0.92) }
+    private var progress: Double { min(1,max(0,1-Double(m.left)/Double(max(1,m.duration)))) }
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing:8) {
-                    Text(m.phase.uppercased()).font(.caption).foregroundStyle(.green)
-                    Text(String(format:"%02d:%02d",m.left/60,m.left%60)).font(.system(size:44,weight:.light,design:.monospaced)).minimumScaleFactor(0.5)
-                    ProgressView(value:Double(max(0,m.duration-m.left)),total:Double(max(1,m.duration))).tint(.green)
-                    if m.pending {
-                        Text("Assign completed focus").font(.caption)
-                        ForEach(m.tasks,id:\.self) { t in Button(t) { m.assign(t); Task { await m.sync() } } }
-                    } else {
-                        Picker("Task",selection:$m.selected) { ForEach(m.tasks,id:\.self){Text($0).tag($0)} }
-                        Button(m.running ? "Pause" : "Start") { m.toggle(); Task { await m.sync() } }.tint(.green)
-                        Button(m.phase == "Focus" ? "Reset" : "Cancel break") { m.reset(); Task { await m.sync() } }
-                    }
-                    Text("\(m.count(m.day())) today").font(.caption)
-                    NavigationLink("History & goals") { stats }
-                    NavigationLink("Tasks & manual") { taskPage }
-                    NavigationLink("Settings & Dropbox") { settings }
-                    Text(m.status).font(.caption2).foregroundStyle(.secondary)
+            List {
+                timerFace
+                    .listRowBackground(Color.clear)
+                if m.pending {
+                    Section {
+                        ForEach(m.tasks,id:\.self) { t in
+                            Button { m.assign(t); Task { await m.sync() } } label: { taskLabel(t, icon:"checkmark.circle") }
+                        }
+                    } header: { Text("Assign focus").font(.system(size:12,weight:.semibold)) }
+                } else {
+                    NavigationLink { taskChoices } label: { taskLabel(m.selected,icon:"folder") }
+                    HStack(spacing:6) {
+                        Button { m.toggle(); Task { await m.sync() } } label: {
+                            Label(m.running ? "Pause" : "Start",systemImage:m.running ? "pause.fill" : "play.fill")
+                                .font(.system(size:14,weight:.semibold)).frame(maxWidth:.infinity,minHeight:36)
+                        }.buttonStyle(.borderedProminent).tint(accent).foregroundStyle(.black)
+                        Button { m.reset(); Task { await m.sync() } } label: {
+                            Image(systemName:m.phase == "Focus" ? "arrow.counterclockwise" : "xmark")
+                                .font(.system(size:14,weight:.semibold)).frame(width:30).frame(minHeight:36)
+                        }.buttonStyle(.bordered).accessibilityLabel(m.phase == "Focus" ? "Reset" : "Cancel break")
+                    }.listRowBackground(Color.clear)
                 }
+                NavigationLink { stats } label: { menuLabel("Activity", "chart.bar.xaxis") }
+                NavigationLink { taskPage } label: { menuLabel("Tasks & manual","checklist") }
+                NavigationLink { settings } label: { menuLabel("Settings & Dropbox","gearshape") }
+                Text(m.status).font(.system(size:11)).foregroundStyle(.secondary)
+                    .listRowBackground(Color.clear)
             }.navigationTitle("Pomodoro")
         }
+        .tint(accent)
         .task { await m.requestAlerts(); m.tick(); await m.sync() }
-        .onReceive(pulse) { _ in m.tick(); Task { await m.autoSync() } }
-        .onChange(of:scene) { _,v in if v == .active { m.tick(); Task { await m.sync() } } }
+        .onReceive(pulse) { _ in
+            if scene == .active { m.tick(); Task { await m.autoSync() } }
+        }
+        .onChange(of:scene) { _,v in
+            if v == .active { m.tick(); Task { await m.checkAlerts(); await m.sync() } }
+        }
+    }
+    var timerFace: some View {
+        VStack(spacing:3) {
+            ZStack {
+                Circle().stroke(phaseColor.opacity(0.16),lineWidth:8)
+                Circle().trim(from:0,to:progress)
+                    .stroke(phaseColor,style:StrokeStyle(lineWidth:8,lineCap:.round))
+                    .rotationEffect(.degrees(-90))
+                VStack(spacing:2) {
+                    Text(m.pending ? "COMPLETE" : m.phase.uppercased())
+                        .font(.system(size:10,weight:.semibold)).tracking(0.5).foregroundStyle(phaseColor)
+                    Text(String(format:"%02d:%02d",m.left/60,m.left%60))
+                        .font(.system(size:33,weight:.semibold,design:.rounded))
+                        .monospacedDigit().lineLimit(1).minimumScaleFactor(0.65)
+                    Text(m.pending ? "Assign session" : m.running ? "IN PROGRESS" : "READY / PAUSED")
+                        .font(.system(size:9,weight:.medium)).foregroundStyle(.secondary)
+                }.padding(12)
+            }.aspectRatio(1,contentMode:.fit).frame(maxWidth:145).frame(maxWidth:.infinity)
+                .padding(.vertical,4)
+                .accessibilityLabel("\(m.phase), \(m.left/60) minutes \(m.left%60) seconds remaining")
+            Text("\(m.count(m.day())) today · cycle \(m.cycle % max(1,m.value("setting:cycles",4)) + 1)/\(m.value("setting:cycles",4))")
+                .font(.system(size:11)).foregroundStyle(.secondary)
+        }.padding(.vertical,4)
+    }
+    func taskLabel(_ name:String,icon:String) -> some View {
+        HStack(spacing:7) {
+            Image(systemName:icon).foregroundStyle(accent).font(.system(size:12))
+            Text(name).font(.system(size:13,weight:.medium)).lineLimit(2)
+                .fixedSize(horizontal:false,vertical:true)
+            Spacer(minLength:0)
+        }.padding(.vertical,7).frame(minHeight:38,alignment:.leading)
+    }
+    func menuLabel(_ name:String,_ icon:String) -> some View {
+        Label(name,systemImage:icon).font(.system(size:13,weight:.medium))
+            .padding(.vertical,5).frame(minHeight:34,alignment:.leading)
+    }
+    var taskChoices: some View {
+        List {
+            ForEach(m.tasks,id:\.self) { t in
+                Button {
+                    m.selected = t; m.persist()
+                } label: {
+                    HStack {
+                        Text(t).font(.system(size:13)).fixedSize(horizontal:false,vertical:true)
+                        Spacer()
+                        if m.selected == t { Image(systemName:"checkmark").foregroundStyle(accent) }
+                    }.frame(minHeight:38)
+                }
+            }
+        }.navigationTitle("Select task")
     }
     var stats: some View {
         List {
             Text("Today: \(m.count(m.day()))")
             Text("Month: \(m.count(String(m.day().prefix(7)))) / \(m.value("goal:month",0))")
             Text("Year: \(m.count(String(m.day().prefix(4)))) / \(m.value("goal:year",0))")
-            Section("Last 7 days") { ForEach(0..<7,id:\.self) { i in let d = m.day(Calendar.current.date(byAdding:.day,value:-i,to:Date()) ?? Date()); HStack { Text(String(d.suffix(5))); Spacer(); Text("\(m.count(d))") } } }
-            Section("By task") { ForEach(m.tasks,id:\.self) { t in Text(t+": "+String(m.history.filter{ $0["task"] as? String == t }.reduce(0){$0+($1["n"] as? Int ?? 1)})) } }
-        }.navigationTitle("Activity")
+            Section("Last 7 days") {
+                ForEach(0..<7,id:\.self) { i in
+                    let d = m.day(Calendar.current.date(byAdding:.day,value:-i,to:Date()) ?? Date())
+                    HStack { Text(String(d.suffix(5))); Spacer(); Text("\(m.count(d))") }
+                }
+            }
+            Section("By task") {
+                ForEach(m.tasks,id:\.self) { t in
+                    HStack { Text(t); Spacer(); Text(String(m.history.filter{ $0["task"] as? String == t }.reduce(0){$0+($1["n"] as? Int ?? 1)})) }
+                }
+            }
+        }.font(.system(size:13)).navigationTitle("Activity")
     }
     var taskPage: some View {
         List {
-            Picker("Task",selection:$m.selected) { ForEach(m.tasks,id:\.self){Text($0).tag($0)} }
-            Stepper("Count: \(manual)",value:$manual,in:1...100)
+            NavigationLink { taskChoices } label: { taskLabel(m.selected,icon:"folder") }
+            NavigationLink {
+                numberEditor("Manual count",value:$manual,range:1...100)
+            } label: { valueRow("Count",manual) }
             Button("Record manually") { m.record(m.selected,manual); Task { await m.sync() } }
             TextField("New task",text:$newTask)
             Button("Add task") { m.addTask(newTask); newTask = ""; Task { await m.sync() } }
             Button("Remove selected",role:.destructive) { remove = true }.disabled(m.selected == "General Work")
-        }.confirmationDialog("Remove task? History is retained.",isPresented:$remove){Button("Remove",role:.destructive){m.removeTask(m.selected); Task{await m.sync()}}}
+        }.font(.system(size:13)).navigationTitle("Tasks")
+        .confirmationDialog("Remove task? History is retained.",isPresented:$remove){
+            Button("Remove",role:.destructive){m.removeTask(m.selected); Task{await m.sync()}}
+        }
+    }
+    func valueRow(_ name:String,_ value:Int) -> some View {
+        HStack { Text(name); Spacer(minLength:4); Text(String(value)).monospacedDigit().foregroundStyle(accent) }
+            .font(.system(size:13)).padding(.vertical,5).frame(minHeight:34)
     }
     func setting(_ name:String,_ k:String,_ fallback:Int,_ range:ClosedRange<Int>) -> some View {
-        Stepper(name+": "+String(m.value(k,fallback)),value:Binding(get:{m.value(k,fallback)},set:{m.put(k,$0); if !m.running && !m.pending { m.reset() }}),in:range)
+        NavigationLink {
+            numberEditor(name,value:Binding(get:{m.value(k,fallback)},set:{
+                m.put(k,$0)
+                if k.hasPrefix("setting:") && !m.running && !m.pending { m.reset() }
+            }),range:range)
+        } label: { valueRow(name,m.value(k,fallback)) }
+    }
+    func numberEditor(_ name:String,value:Binding<Int>,range:ClosedRange<Int>) -> some View {
+        // The Crown is reserved for numeric adjustment only on this dedicated page.
+        let crown = Binding<Double>(get:{Double(value.wrappedValue)},set:{v in
+            let n = min(range.upperBound,max(range.lowerBound,Int(v.rounded())))
+            if n != value.wrappedValue { value.wrappedValue = n }
+        })
+        return VStack(spacing:12) {
+            Text(name).font(.system(size:13))
+            Text(String(value.wrappedValue)).font(.system(size:33,weight:.semibold,design:.rounded))
+                .monospacedDigit().foregroundStyle(accent)
+            HStack {
+                Button { if value.wrappedValue > range.lowerBound { value.wrappedValue -= 1 } } label: { Image(systemName:"minus") }
+                Button { if value.wrappedValue < range.upperBound { value.wrappedValue += 1 } } label: { Image(systemName:"plus") }
+            }.buttonStyle(.bordered)
+            Text("Turn Crown to adjust").font(.system(size:10)).foregroundStyle(.secondary)
+        }.focusable().digitalCrownRotation(crown,from:Double(range.lowerBound),through:Double(range.upperBound),by:1,sensitivity:.medium,isContinuous:false,isHapticFeedbackEnabled:true)
     }
     var settings: some View {
         List {
@@ -273,7 +474,18 @@ struct Home: View {
                 setting("Short min","setting:shortdur",5,1...180)
                 setting("Long min","setting:longdur",15,1...180)
                 setting("Cycles","setting:cycles",4,1...180)
+            }
+            Section("Alerts") {
                 Button("Enable alerts"){Task{await m.requestAlerts()}}
+                Button("Test alert (10 sec)"){Task{await m.testAlert()}}
+                Text(m.alertStatus).font(.system(size:11)).foregroundStyle(.secondary)
+            }
+            Section("Appearance") {
+                ForEach(["Orange","Sage","Ice"],id:\.self) { name in
+                    Button { m.palette = name } label: {
+                        HStack { Text(name); Spacer(); if m.palette == name { Image(systemName:"checkmark").foregroundStyle(accent) } }
+                    }
+                }
             }
             Section("Goals") {
                 setting("Month","goal:month",0,0...200000)
@@ -286,15 +498,18 @@ struct Home: View {
                     Button("Connect Dropbox"){m.beginAuth()}
                     if let url = m.authURL {
                         Link("Open Dropbox",destination:url)
-                        Text("If link unavailable, open the pairing page on your phone and enter app key and challenge below.").font(.caption2)
-                        Text(m.challenge).font(.caption2)
+                        Text("Or open the pairing page on your phone and enter the key and challenge.").font(.system(size:11))
+                        Text(m.challenge).font(.system(size:10,design:.monospaced))
                         TextField("Authorization code",text:$m.code)
                         Button("Finish connection"){Task{await m.finishAuth()}}
                     }
                 }
-                Text(m.status).font(.caption2)
+                Text(m.status).font(.system(size:11))
             }
-            Section("About") { Text("Pomodoro • Open source (MIT)"); Link("Source & privacy",destination:URL(string:"https://gyuroqumurdjiev.github.io/pomodoro/watchOS/privacy.html")!) }
-        }.navigationTitle("Settings")
+            Section("About") {
+                Text("Pomodoro • Open source (MIT)")
+                Link("Source & privacy",destination:URL(string:"https://gyuroqumurdjiev.github.io/pomodoro/watchOS/privacy.html")!)
+            }
+        }.font(.system(size:13)).navigationTitle("Settings")
     }
 }
